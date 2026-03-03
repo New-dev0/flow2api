@@ -2,7 +2,7 @@
 import aiosqlite
 import json
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from pathlib import Path
 from .models import Token, TokenStats, Task, RequestLog, AdminConfig, ProxyConfig, GenerationConfig, CacheConfig, Project, CaptchaConfig, PluginConfig
 
@@ -77,17 +77,28 @@ class Database:
         if count[0] == 0:
             proxy_enabled = False
             proxy_url = None
+            media_proxy_enabled = False
+            media_proxy_url = None
 
             if config_dict:
                 proxy_config = config_dict.get("proxy", {})
                 proxy_enabled = proxy_config.get("proxy_enabled", False)
                 proxy_url = proxy_config.get("proxy_url", "")
                 proxy_url = proxy_url if proxy_url else None
+                media_proxy_enabled = proxy_config.get(
+                    "media_proxy_enabled",
+                    proxy_config.get("image_io_proxy_enabled", False)
+                )
+                media_proxy_url = proxy_config.get(
+                    "media_proxy_url",
+                    proxy_config.get("image_io_proxy_url", "")
+                )
+                media_proxy_url = media_proxy_url if media_proxy_url else None
 
             await db.execute("""
-                INSERT INTO proxy_config (id, enabled, proxy_url)
-                VALUES (1, ?, ?)
-            """, (proxy_enabled, proxy_url))
+                INSERT INTO proxy_config (id, enabled, proxy_url, media_proxy_enabled, media_proxy_url)
+                VALUES (1, ?, ?, ?, ?)
+            """, (proxy_enabled, proxy_url, media_proxy_enabled, media_proxy_url))
 
         # Ensure generation_config has a row
         cursor = await db.execute("SELECT COUNT(*) FROM generation_config")
@@ -207,6 +218,20 @@ class Database:
                     )
                 """)
 
+            # Check and create proxy_config table if missing
+            if not await self._table_exists(db, "proxy_config"):
+                print("  ✓ Creating missing table: proxy_config")
+                await db.execute("""
+                    CREATE TABLE proxy_config (
+                        id INTEGER PRIMARY KEY DEFAULT 1,
+                        enabled BOOLEAN DEFAULT 0,
+                        proxy_url TEXT,
+                        media_proxy_enabled BOOLEAN DEFAULT 0,
+                        media_proxy_url TEXT,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
             # Check and create captcha_config table if missing
             if not await self._table_exists(db, "captcha_config"):
                 print("  ✓ Creating missing table: captcha_config")
@@ -258,6 +283,7 @@ class Database:
                     ("video_enabled", "BOOLEAN DEFAULT 1"),
                     ("image_concurrency", "INTEGER DEFAULT -1"),
                     ("video_concurrency", "INTEGER DEFAULT -1"),
+                    ("captcha_proxy_url", "TEXT"),  # token级打码代理
                     ("ban_reason", "TEXT"),  # 禁用原因
                     ("banned_at", "TIMESTAMP"),  # 禁用时间
                 ]
@@ -278,6 +304,21 @@ class Database:
                         print("  ✓ Added column 'error_ban_threshold' to admin_config table")
                     except Exception as e:
                         print(f"  ✗ Failed to add column 'error_ban_threshold': {e}")
+
+            # Check and add missing columns to proxy_config table
+            if await self._table_exists(db, "proxy_config"):
+                proxy_columns_to_add = [
+                    ("media_proxy_enabled", "BOOLEAN DEFAULT 0"),
+                    ("media_proxy_url", "TEXT"),
+                ]
+
+                for col_name, col_type in proxy_columns_to_add:
+                    if not await self._column_exists(db, "proxy_config", col_name):
+                        try:
+                            await db.execute(f"ALTER TABLE proxy_config ADD COLUMN {col_name} {col_type}")
+                            print(f"  ✓ Added column '{col_name}' to proxy_config table")
+                        except Exception as e:
+                            print(f"  ✗ Failed to add column '{col_name}': {e}")
 
             # Check and add missing columns to captcha_config table
             if await self._table_exists(db, "captcha_config"):
@@ -366,6 +407,7 @@ class Database:
                     video_enabled BOOLEAN DEFAULT 1,
                     image_concurrency INTEGER DEFAULT -1,
                     video_concurrency INTEGER DEFAULT -1,
+                    captcha_proxy_url TEXT,
                     ban_reason TEXT,
                     banned_at TIMESTAMP
                 )
@@ -457,6 +499,8 @@ class Database:
                     id INTEGER PRIMARY KEY DEFAULT 1,
                     enabled BOOLEAN DEFAULT 0,
                     proxy_url TEXT,
+                    media_proxy_enabled BOOLEAN DEFAULT 0,
+                    media_proxy_url TEXT,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -535,9 +579,18 @@ class Database:
             await db.execute("CREATE INDEX IF NOT EXISTS idx_task_id ON tasks(task_id)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_token_st ON tokens(st)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_project_id ON projects(project_id)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_tokens_email ON tokens(email)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_tokens_is_active_last_used_at ON tokens(is_active, last_used_at)")
 
             # Migrate request_logs table if needed
             await self._migrate_request_logs(db)
+
+            # Request logs query indexes (列表按 created_at 排序 / token 过滤)
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_token_id_created_at ON request_logs(token_id, created_at DESC)")
+
+            # Token stats lookup index
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_token_stats_token_id ON token_stats(token_id)")
 
             await db.commit()
 
@@ -602,13 +655,13 @@ class Database:
             cursor = await db.execute("""
                 INSERT INTO tokens (st, at, at_expires, email, name, remark, is_active,
                                    credits, user_paygate_tier, current_project_id, current_project_name,
-                                   image_enabled, video_enabled, image_concurrency, video_concurrency)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   image_enabled, video_enabled, image_concurrency, video_concurrency, captcha_proxy_url)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (token.st, token.at, token.at_expires, token.email, token.name, token.remark,
                   token.is_active, token.credits, token.user_paygate_tier,
                   token.current_project_id, token.current_project_name,
                   token.image_enabled, token.video_enabled,
-                  token.image_concurrency, token.video_concurrency))
+                  token.image_concurrency, token.video_concurrency, token.captcha_proxy_url))
             await db.commit()
             token_id = cursor.lastrowid
 
@@ -657,6 +710,81 @@ class Database:
             cursor = await db.execute("SELECT * FROM tokens ORDER BY created_at DESC")
             rows = await cursor.fetchall()
             return [Token(**dict(row)) for row in rows]
+
+    async def get_all_tokens_with_stats(self) -> List[Dict[str, Any]]:
+        """Get all tokens with merged statistics in one query"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("""
+                SELECT
+                    t.*,
+                    COALESCE(ts.image_count, 0) AS image_count,
+                    COALESCE(ts.video_count, 0) AS video_count,
+                    COALESCE(ts.error_count, 0) AS error_count
+                FROM tokens t
+                LEFT JOIN token_stats ts ON ts.token_id = t.id
+                ORDER BY t.created_at DESC
+            """)
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+    async def get_dashboard_stats(self) -> Dict[str, int]:
+        """Get dashboard counters with aggregated SQL queries"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+
+            token_cursor = await db.execute("""
+                SELECT
+                    COUNT(*) AS total_tokens,
+                    COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_tokens
+                FROM tokens
+            """)
+            token_row = await token_cursor.fetchone()
+
+            stats_cursor = await db.execute("""
+                SELECT
+                    COALESCE(SUM(image_count), 0) AS total_images,
+                    COALESCE(SUM(video_count), 0) AS total_videos,
+                    COALESCE(SUM(error_count), 0) AS total_errors,
+                    COALESCE(SUM(today_image_count), 0) AS today_images,
+                    COALESCE(SUM(today_video_count), 0) AS today_videos,
+                    COALESCE(SUM(today_error_count), 0) AS today_errors
+                FROM token_stats
+            """)
+            stats_row = await stats_cursor.fetchone()
+
+            token_data = dict(token_row) if token_row else {}
+            stats_data = dict(stats_row) if stats_row else {}
+
+            return {
+                "total_tokens": int(token_data.get("total_tokens") or 0),
+                "active_tokens": int(token_data.get("active_tokens") or 0),
+                "total_images": int(stats_data.get("total_images") or 0),
+                "total_videos": int(stats_data.get("total_videos") or 0),
+                "total_errors": int(stats_data.get("total_errors") or 0),
+                "today_images": int(stats_data.get("today_images") or 0),
+                "today_videos": int(stats_data.get("today_videos") or 0),
+                "today_errors": int(stats_data.get("today_errors") or 0)
+            }
+
+    async def get_system_info_stats(self) -> Dict[str, int]:
+        """Get lightweight system counters used by admin dashboard"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("""
+                SELECT
+                    COUNT(*) AS total_tokens,
+                    COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_tokens,
+                    COALESCE(SUM(CASE WHEN is_active = 1 THEN credits ELSE 0 END), 0) AS total_credits
+                FROM tokens
+            """)
+            row = await cursor.fetchone()
+            data = dict(row) if row else {}
+            return {
+                "total_tokens": int(data.get("total_tokens") or 0),
+                "active_tokens": int(data.get("active_tokens") or 0),
+                "total_credits": int(data.get("total_credits") or 0)
+            }
 
     async def get_active_tokens(self) -> List[Token]:
         """Get all active tokens"""
@@ -946,14 +1074,47 @@ class Database:
                 return ProxyConfig(**dict(row))
             return None
 
-    async def update_proxy_config(self, enabled: bool, proxy_url: Optional[str] = None):
+    async def update_proxy_config(
+        self,
+        enabled: bool,
+        proxy_url: Optional[str] = None,
+        media_proxy_enabled: Optional[bool] = None,
+        media_proxy_url: Optional[str] = None
+    ):
         """Update proxy configuration"""
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("""
-                UPDATE proxy_config
-                SET enabled = ?, proxy_url = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = 1
-            """, (enabled, proxy_url))
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("SELECT * FROM proxy_config WHERE id = 1")
+            row = await cursor.fetchone()
+
+            if row:
+                current = dict(row)
+                new_media_proxy_enabled = (
+                    media_proxy_enabled
+                    if media_proxy_enabled is not None
+                    else current.get("media_proxy_enabled", False)
+                )
+                new_media_proxy_url = (
+                    media_proxy_url
+                    if media_proxy_url is not None
+                    else current.get("media_proxy_url")
+                )
+
+                await db.execute("""
+                    UPDATE proxy_config
+                    SET enabled = ?, proxy_url = ?,
+                        media_proxy_enabled = ?, media_proxy_url = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = 1
+                """, (enabled, proxy_url, new_media_proxy_enabled, new_media_proxy_url))
+            else:
+                new_media_proxy_enabled = media_proxy_enabled if media_proxy_enabled is not None else False
+                new_media_proxy_url = media_proxy_url
+                await db.execute("""
+                    INSERT INTO proxy_config (id, enabled, proxy_url, media_proxy_enabled, media_proxy_url)
+                    VALUES (1, ?, ?, ?, ?)
+                """, (enabled, proxy_url, new_media_proxy_enabled, new_media_proxy_url))
+
             await db.commit()
 
     async def get_generation_config(self) -> Optional[GenerationConfig]:
@@ -987,19 +1148,19 @@ class Database:
                   log.status_code, log.duration))
             await db.commit()
 
-    async def get_logs(self, limit: int = 100, token_id: Optional[int] = None):
-        """Get request logs with token email"""
+    async def get_logs(self, limit: int = 100, token_id: Optional[int] = None, include_payload: bool = False):
+        """Get request logs with token info, optionally including payload fields"""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
+            payload_columns = "rl.request_body, rl.response_body," if include_payload else ""
 
             if token_id:
-                cursor = await db.execute("""
+                cursor = await db.execute(f"""
                     SELECT
                         rl.id,
                         rl.token_id,
                         rl.operation,
-                        rl.request_body,
-                        rl.response_body,
+                        {payload_columns}
                         rl.status_code,
                         rl.duration,
                         rl.created_at,
@@ -1012,13 +1173,12 @@ class Database:
                     LIMIT ?
                 """, (token_id, limit))
             else:
-                cursor = await db.execute("""
+                cursor = await db.execute(f"""
                     SELECT
                         rl.id,
                         rl.token_id,
                         rl.operation,
-                        rl.request_body,
-                        rl.response_body,
+                        {payload_columns}
                         rl.status_code,
                         rl.duration,
                         rl.created_at,
@@ -1032,6 +1192,30 @@ class Database:
 
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+
+    async def get_log_detail(self, log_id: int) -> Optional[Dict[str, Any]]:
+        """Get single request log detail including payload fields"""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute("""
+                SELECT
+                    rl.id,
+                    rl.token_id,
+                    rl.operation,
+                    rl.request_body,
+                    rl.response_body,
+                    rl.status_code,
+                    rl.duration,
+                    rl.created_at,
+                    t.email as token_email,
+                    t.name as token_username
+                FROM request_logs rl
+                LEFT JOIN tokens t ON rl.token_id = t.id
+                WHERE rl.id = ?
+                LIMIT 1
+            """, (log_id,))
+            row = await cursor.fetchone()
+            return dict(row) if row else None
 
     async def clear_all_logs(self):
         """Clear all request logs"""

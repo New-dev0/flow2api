@@ -38,6 +38,9 @@ class Token(BaseModel):
     image_concurrency: int = -1  # -1表示无限制
     video_concurrency: int = -1  # -1表示无限制
 
+    # 打码代理（token 级，可覆盖全局浏览器打码代理）
+    captcha_proxy_url: Optional[str] = None
+
     # 429禁用相关
     ban_reason: Optional[str] = None  # 禁用原因: "429_rate_limit" 或 None
     banned_at: Optional[datetime] = None  # 禁用时间
@@ -112,8 +115,10 @@ class AdminConfig(BaseModel):
 class ProxyConfig(BaseModel):
     """Proxy configuration"""
     id: int = 1
-    enabled: bool = False
-    proxy_url: Optional[str] = None
+    enabled: bool = False  # 请求代理开关
+    proxy_url: Optional[str] = None  # 请求代理地址
+    media_proxy_enabled: bool = False  # 图片上传/下载代理开关
+    media_proxy_url: Optional[str] = None  # 图片上传/下载代理地址
 
 
 class GenerationConfig(BaseModel):
